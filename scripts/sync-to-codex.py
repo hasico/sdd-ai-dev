@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,7 +58,9 @@ PROTECTED_NAMES = {
 SECRET_LINE_RE = re.compile(
     r"(-----BEGIN .*PRIVATE KEY-----|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9_]+|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}|"
     r"\b[0-9]{8,10}:[A-Za-z0-9_-]{30,}\b|AKIA[0-9A-Z]{16}|"
-    r"(password|secret|token|api[_-]?key)\s*=\s*(?!process\.env\.)[A-Za-z0-9_./+=:-]{8,})",
+    # No '.' in the keyword-value charset: dotted runs are code (`x = obj.method`),
+    # while dot-separated secrets (JWT) still match — each segment alone is >=8 chars.
+    r"(password|secret|token|api[_-]?key)\s*=\s*(?!process\.env\.)[A-Za-z0-9_/+=:-]{8,})",
     re.IGNORECASE,
 )
 SECRET_PLACEHOLDER_RE = re.compile(r"(EXAMPLE|PLACEHOLDER|REDACTED|DUMMY|FAKE)", re.IGNORECASE)
@@ -139,7 +142,10 @@ def opaque_bytes_look_secret(data: bytes) -> bool:
     except UnicodeDecodeError:
         # Non-UTF-8 binary: line-scanning random bytes false-positives, so only
         # probe for an ASCII PEM key header, incl. NUL-interleaved wide encodings.
-        return b"-----BEGIN" in data or b"-----BEGIN" in data.replace(b"\x00", b"")
+        # Full "PRIVATE KEY" header, not the bare "-----BEGIN" prefix: a large
+        # binary legitimately contains that 13-byte run as random noise.
+        header = re.compile(rb"-----BEGIN [^\n]{0,64}PRIVATE KEY-----")
+        return bool(header.search(data)) or bool(header.search(data.replace(b"\x00", b"")))
     if contains_secret_like_content(text):
         return True
     # Wide-encoded (UTF-16/32) text still decodes as UTF-8 but with interleaved
@@ -187,6 +193,25 @@ def validate_slug(slug: str) -> None:
         raise ProtectedPathError(f"invalid generated path segment: {slug}")
     if slug.upper() in {"CON", "PRN", "AUX", "NUL"}:
         raise ProtectedPathError(f"reserved generated path segment: {slug}")
+
+
+# CPython exports the reparse-tag constants on Windows builds only.
+IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+
+
+def is_dir_link(path: Path) -> bool:
+    """Whether a directory entry is a symlink or a Windows junction.
+
+    Junctions report is_symlink() == False but resolve outside their entry,
+    so they must be mirrored/skipped like symlinks instead of walked.
+    """
+    if path.is_symlink():
+        return True
+    try:
+        st = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    return getattr(st, "st_reparse_tag", 0) == IO_REPARSE_TAG_MOUNT_POINT
 
 
 def reject_symlink(path: Path, allow_leaf: bool = False) -> None:
@@ -812,7 +837,9 @@ def assert_mirror_source_shape(link: str, kind: str, *, leaf_is_dir: bool = Fals
     file as an agent/command definition. `leaf_is_dir` accepts a skill directory
     leaf (`.claude/skills/<name>`) instead of an `.md` file leaf.
     """
-    if link.startswith("/"):
+    if link.startswith("/") or "\\" in link or re.match(r"^[A-Za-z]:", link):
+        # A Windows junction readlink returns an absolute native path (C:\...);
+        # genuine mirror links are relative with forward slashes.
         raise ProtectedPathError(f"mirrored {kind} symlink must be relative: {link}")
     parts = link.split("/")
     seen_non_ascent = False
@@ -1071,16 +1098,22 @@ def build_skill_items(
         return []
     items: list[PlanItem] = []
     skill_names: set[str] = set()
-    for skill_dir in sorted(path for path in source_root.iterdir() if path.is_dir() or path.is_symlink()):
+    # Hidden dirs at the skills root (e.g. .trash, .sync) are skill-manager
+    # staging/runtime state, never skills; validate_slug would reject them anyway.
+    for skill_dir in sorted(
+        path
+        for path in source_root.iterdir()
+        if (path.is_dir() or path.is_symlink()) and not path.name.startswith(".")
+    ):
         # claude.ai account-synced skills are not the maintainer's, and Codex ships its own built-ins.
         if skill_dir.name == "synced":
             continue
         validate_slug(skill_dir.name)
-        # A skill dir that is itself a symlink (shared from a nested project) is
+        # A skill dir that is itself a symlink or junction (shared from elsewhere) is
         # mirrored as a symlink, never walked/copied file-by-file. A link whose
         # mirror would leave ~/.codex (e.g. pointing into ~/projects) cannot be
         # mirrored; skip it with a warning instead of failing the whole sync.
-        if skill_dir.is_symlink():
+        if is_dir_link(skill_dir):
             try:
                 items.append(make_skill_symlink_item(skill_dir, target_root, "skill", config, manifest_links))
             except ProtectedPathError as exc:
@@ -1376,10 +1409,10 @@ def build_project_items(
     skills_root = project / ".claude" / "skills"
     codex_skills_dir = project / PROJECT_SKILLS_REL
     if skills_root.exists():
-        for child in sorted(skills_root.iterdir()):
-            # A skill dir that is itself a symlink (shared from nested-project) is
+        for child in sorted(path for path in skills_root.iterdir() if not path.name.startswith(".")):
+            # A skill dir that is itself a symlink or junction (shared from nested-project) is
             # mirrored as a symlink, never walked/copied file-by-file.
-            if child.is_symlink():
+            if is_dir_link(child):
                 items.append(
                     make_skill_symlink_item(child, codex_skills_dir, "project-skill", config, manifest_links)
                 )
@@ -2036,4 +2069,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A cp1251 console cannot encode some diff characters (e.g. '→'); never
+    # let a print error abort the run before --apply takes effect.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     sys.exit(main())
